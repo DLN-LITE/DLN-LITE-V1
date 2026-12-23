@@ -1,6 +1,34 @@
-import React, { useEffect, useRef, useState } from "react";
-import { predictManual } from "../services/api";
+import React, { useEffect, useRef, useState, useCallback } from "react";
+import { predictManual, getPortCongestion } from "../services/api";
 import { Card, Button, RiskBar, Badge, Skeleton } from "../components/ui";
+import { RefreshCw, Zap } from "lucide-react";
+
+const PORTS = [
+  "Shanghai",
+  "Singapore",
+  "Rotterdam",
+  "Busan",
+  "Los Angeles",
+  "Hamburg",
+  "Dubai",
+  "Mumbai",
+  "Felixstowe",
+  "Tokyo",
+  "Antwerp",
+  "Santos",
+  "Hong Kong",
+  "Valencia",
+  "Sydney",
+  "Colombo",
+];
+
+const CARRIERS = [
+  "OceanFreight Co",
+  "GlobalShip Ltd",
+  "MarineX",
+  "AquaLine",
+  "SeaRoute Express",
+];
 
 export default function RiskPredictor({ embedded = false }) {
   const requestRef = useRef(0);
@@ -10,24 +38,64 @@ export default function RiskPredictor({ embedded = false }) {
     carrier: "OceanFreight Co",
     cargo_type: "Electronics",
     weight_kg: 12500,
-    distance_km: 19000,
+    distance_km: 19550,
     num_stops: 1,
-    origin_congestion: 0.5,
-    destination_congestion: 0.5,
-    weather_severity: "clear",
-    carrier_delay_rate: 0.2,
-    route_avg_delay_days: 3,
+    origin_congestion: 0.85,
+    destination_congestion: 0.64,
+    weather_severity: "moderate",
+    carrier_delay_rate: 0.18,
+    route_avg_delay_days: 3.1,
   });
 
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState(null);
 
+  // Live telemetry state
+  const [liveTelemetries, setLiveTelemetries] = useState({});
+  const [isLiveSync, setIsLiveSync] = useState(true);
+  const [syncingTelemetry, setSyncingTelemetry] = useState(false);
+
   const setField = (field) => (e) => {
     const val = e.target.type === "number" ? parseFloat(e.target.value) || 0 : e.target.value;
     setForm((curr) => ({ ...curr, [field]: val }));
   };
 
+  // Sync real-time port congestion from live API
+  const syncLiveCongestion = useCallback(async (origin, dest) => {
+    setSyncingTelemetry(true);
+    try {
+      const res = await getPortCongestion(`${origin},${dest}`);
+      if (res?.data) {
+        const oData = res.data[origin];
+        const dData = res.data[dest];
+        setLiveTelemetries(res.data);
+
+        setForm((curr) => ({
+          ...curr,
+          origin_congestion: oData?.congestion ?? curr.origin_congestion,
+          destination_congestion: dData?.congestion ?? curr.destination_congestion,
+          weather_severity: oData?.liveWeather?.severity === "storm" || dData?.liveWeather?.severity === "storm"
+            ? "storm"
+            : oData?.liveWeather?.severity === "moderate" || dData?.liveWeather?.severity === "moderate"
+            ? "moderate"
+            : "clear",
+        }));
+        setIsLiveSync(true);
+      }
+    } catch (err) {
+      console.warn("Could not sync live port congestion:", err.message);
+    } finally {
+      setSyncingTelemetry(false);
+    }
+  }, []);
+
+  // When origin or destination changes, sync live telemetry
+  useEffect(() => {
+    syncLiveCongestion(form.origin_port, form.destination_port);
+  }, [form.origin_port, form.destination_port, syncLiveCongestion]);
+
+  // Debounced ML inference
   const handlePredict = async (nextForm = form) => {
     const reqId = ++requestRef.current;
     setLoading(true);
@@ -66,6 +134,9 @@ export default function RiskPredictor({ embedded = false }) {
         { label: "Carrier Historical Variance", weight: Math.round(form.carrier_delay_rate * 100) },
       ];
 
+  const originTel = liveTelemetries[form.origin_port];
+  const destTel = liveTelemetries[form.destination_port];
+
   return (
     <div style={{ display: "grid", gridTemplateColumns: "1.3fr 1fr", gap: 16, alignItems: "start" }}>
       {/* Inputs Card */}
@@ -74,17 +145,29 @@ export default function RiskPredictor({ embedded = false }) {
           <div className="mn-form-grid">
             <div className="mn-field">
               <label className="mn-label">Origin Port</label>
-              <input className="mn-input" value={form.origin_port} onChange={setField("origin_port")} />
+              <select className="mn-select" value={form.origin_port} onChange={setField("origin_port")}>
+                {PORTS.map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
             </div>
 
             <div className="mn-field">
               <label className="mn-label">Destination Port</label>
-              <input className="mn-input" value={form.destination_port} onChange={setField("destination_port")} />
+              <select className="mn-select" value={form.destination_port} onChange={setField("destination_port")}>
+                {PORTS.map((p) => (
+                  <option key={p} value={p}>{p}</option>
+                ))}
+              </select>
             </div>
 
             <div className="mn-field">
               <label className="mn-label">Carrier</label>
-              <input className="mn-input" value={form.carrier} onChange={setField("carrier")} />
+              <select className="mn-select" value={form.carrier} onChange={setField("carrier")}>
+                {CARRIERS.map((c) => (
+                  <option key={c} value={c}>{c}</option>
+                ))}
+              </select>
             </div>
 
             <div className="mn-field">
@@ -117,37 +200,79 @@ export default function RiskPredictor({ embedded = false }) {
             </div>
           </div>
 
-          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 4 }}>
-            <div className="mn-field">
-              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                <span className="mn-label">Origin Port Congestion</span>
-                <span className="mn-mono">{Math.round(form.origin_congestion * 100)}%</span>
+          {/* ── Real-Time Port Congestion Sliders with Live Telemetry ── */}
+          <div style={{ display: "flex", flexDirection: "column", gap: 12, marginTop: 4, padding: "10px 12px", borderRadius: 6, border: "1px solid var(--border)", backgroundColor: "var(--surface-muted, rgba(255,255,255,0.02))" }}>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
+              <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Zap size={14} style={{ color: isLiveSync ? "var(--ok)" : "var(--warn)" }} />
+                <span style={{ fontSize: 12, fontWeight: 600 }}>Port Congestion Telemetry</span>
+                <Badge variant={isLiveSync ? "ok" : "warn"}>
+                  {isLiveSync ? "⚡ Live Telemetry Synced" : "✏️ Manual Override"}
+                </Badge>
               </div>
-              <input
-                type="range"
-                min="0"
-                max="1"
-                step="0.05"
-                value={form.origin_congestion}
-                onChange={(e) => setForm({ ...form, origin_congestion: parseFloat(e.target.value) })}
-                style={{ width: "100%", accentColor: "var(--accent)" }}
-              />
+
+              {!isLiveSync && (
+                <button
+                  type="button"
+                  className="mn-btn ghost"
+                  onClick={() => syncLiveCongestion(form.origin_port, form.destination_port)}
+                  style={{ fontSize: 11, padding: "2px 6px", height: 24, gap: 4 }}
+                  title="Snap sliders back to live Open-Meteo & berth observations"
+                >
+                  <RefreshCw size={11} className={syncingTelemetry ? "animate-spin" : ""} />
+                  <span>Sync Live</span>
+                </button>
+              )}
             </div>
 
+            {/* Origin Congestion Slider */}
             <div className="mn-field">
               <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-                <span className="mn-label">Destination Port Congestion</span>
-                <span className="mn-mono">{Math.round(form.destination_congestion * 100)}%</span>
+                <span className="mn-label">{form.origin_port} Congestion</span>
+                <span className="mn-mono" style={{ fontWeight: 600 }}>{Math.round(form.origin_congestion * 100)}%</span>
               </div>
               <input
                 type="range"
-                min="0"
-                max="1"
-                step="0.05"
-                value={form.destination_congestion}
-                onChange={(e) => setForm({ ...form, destination_congestion: parseFloat(e.target.value) })}
+                min="0.10"
+                max="0.95"
+                step="0.01"
+                value={form.origin_congestion}
+                onChange={(e) => {
+                  setForm({ ...form, origin_congestion: parseFloat(e.target.value) });
+                  setIsLiveSync(false);
+                }}
                 style={{ width: "100%", accentColor: "var(--accent)" }}
               />
+              {originTel?.breakdown && (
+                <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>
+                  Live Breakdown: {originTel.breakdown.base}% base terminal load • {originTel.breakdown.weatherNote} • {originTel.breakdown.timeNote}
+                </div>
+              )}
+            </div>
+
+            {/* Destination Congestion Slider */}
+            <div className="mn-field">
+              <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
+                <span className="mn-label">{form.destination_port} Congestion</span>
+                <span className="mn-mono" style={{ fontWeight: 600 }}>{Math.round(form.destination_congestion * 100)}%</span>
+              </div>
+              <input
+                type="range"
+                min="0.10"
+                max="0.95"
+                step="0.01"
+                value={form.destination_congestion}
+                onChange={(e) => {
+                  setForm({ ...form, destination_congestion: parseFloat(e.target.value) });
+                  setIsLiveSync(false);
+                }}
+                style={{ width: "100%", accentColor: "var(--accent)" }}
+              />
+              {destTel?.breakdown && (
+                <div style={{ fontSize: 10, color: "var(--muted)", marginTop: 2 }}>
+                  Live Breakdown: {destTel.breakdown.base}% base terminal load • {destTel.breakdown.weatherNote} • {destTel.breakdown.timeNote}
+                </div>
+              )}
             </div>
           </div>
 

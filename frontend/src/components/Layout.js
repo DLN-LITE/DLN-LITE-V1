@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useRef } from "react";
+import { flushSync } from "react-dom";
 import { NavLink, Outlet, useLocation, useNavigate } from "react-router-dom";
 import {
   LayoutDashboard,
@@ -15,9 +16,26 @@ import {
   User,
   LogOut,
   Check,
+  Sun,
+  Moon,
 } from "lucide-react";
 
 const STORAGE_KEY = "dln-lite-role-session";
+const THEME_STORAGE_KEY = "dln-lite-theme";
+
+function getInitialTheme() {
+  try {
+    const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === "light" || saved === "dark") return saved;
+  } catch {
+    // ignore storage errors
+  }
+  const attr = document.documentElement.getAttribute("data-theme");
+  if (attr === "light" || attr === "dark") return attr;
+  return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
 
 const ROLE_INFO = {
   shipper: { label: "Shipper", desc: "Warehouse & dispatch", dotClass: "ok" },
@@ -69,8 +87,64 @@ export default function Layout() {
   const [authModalOpen, setAuthModalOpen] = useState(false);
   const [activeRole, setActiveRole] = useState("shipper");
   const [activeUser, setActiveUser] = useState("Shipper Ops");
+  const [theme, setTheme] = useState(getInitialTheme);
   const [authForm, setAuthForm] = useState({ name: "", email: "", role: "shipper" });
   const menuRef = useRef(null);
+
+  useEffect(() => {
+    document.documentElement.setAttribute("data-theme", theme);
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = (event) => {
+    const next = theme === "dark" ? "light" : "dark";
+    const prefersReduced =
+      window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+    if (!document.startViewTransition || prefersReduced) {
+      setTheme(next);
+      return;
+    }
+
+    const rect = event?.currentTarget?.getBoundingClientRect();
+    const x = rect ? rect.left + rect.width / 2 : window.innerWidth - 40;
+    const y = rect ? rect.top + rect.height / 2 : 24;
+    const endRadius = Math.hypot(
+      Math.max(x, window.innerWidth - x),
+      Math.max(y, window.innerHeight - y)
+    );
+
+    const transition = document.startViewTransition(() => {
+      document.documentElement.setAttribute("data-theme", next);
+      flushSync(() => {
+        setTheme(next);
+      });
+    });
+
+    transition.ready
+      .then(() => {
+        document.documentElement.animate(
+          {
+            clipPath: [
+              `circle(0px at ${x}px ${y}px)`,
+              `circle(${endRadius}px at ${x}px ${y}px)`,
+            ],
+          },
+          {
+            duration: 800,
+            easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+            pseudoElement: "::view-transition-new(root)",
+          }
+        );
+      })
+      .catch(() => {
+        // Ignore aborted transition if user clicks rapidly
+      });
+  };
 
   // Load saved session on mount
   useEffect(() => {
@@ -178,6 +252,22 @@ export default function Layout() {
           </div>
 
           <div className="mn-header-right">
+            {/* Theme toggle (UI-only) */}
+            <button
+              type="button"
+              className="mn-btn secondary"
+              onClick={toggleTheme}
+              style={{ height: 28, width: 28, padding: 0, justifyContent: "center" }}
+              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+              aria-label={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {theme === "dark" ? (
+                <Sun size={14} strokeWidth={1.75} />
+              ) : (
+                <Moon size={14} strokeWidth={1.75} />
+              )}
+            </button>
+
             {/* Role dropdown */}
             <div style={{ position: "relative" }} ref={menuRef}>
               <button

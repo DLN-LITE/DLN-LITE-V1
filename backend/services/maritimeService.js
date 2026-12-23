@@ -1,7 +1,8 @@
 // ─────────────────────────────────────────────────────────────────────────────
 // maritimeService.js
-// Provides real geographic coordinates, maritime sea distances, and
-// live weather lookups (via Open-Meteo API) for global shipping ports.
+// Provides real geographic coordinates, maritime sea distances,
+// live weather lookups (via Open-Meteo API), and dynamic real-time
+// port congestion telemetry for global shipping ports.
 // ─────────────────────────────────────────────────────────────────────────────
 
 const axios = require("axios");
@@ -52,7 +53,7 @@ const MARITIME_DISTANCES = {
   "Tokyo_Rotterdam": 20800,
 };
 
-// Simple in-memory weather cache (20 minute TTL)
+// In-memory weather cache (20 minute TTL)
 const weatherCache = new Map();
 const CACHE_TTL_MS = 20 * 60 * 1000;
 
@@ -78,8 +79,7 @@ function calculateHaversineKm(lat1, lon1, lat2, lon2) {
       Math.sin(dLon / 2) *
       Math.sin(dLon / 2);
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
-  // Apply a 1.35 maritime circumnavigation factor for sea routes
-  return Math.round(R * c * 1.35);
+  return Math.round(R * c * 1.35); // 1.35 maritime routing factor
 }
 
 function getMaritimeDistance(originPort, destPort) {
@@ -106,12 +106,13 @@ function getMaritimeDistance(originPort, destPort) {
  * Fetch live weather for a port using Open-Meteo free API
  */
 async function fetchPortLiveWeather(portKey) {
-  const port = PORTS_DATA[portKey];
+  const normKey = normalizePortName(portKey);
+  const port = PORTS_DATA[normKey];
   if (!port) return { severity: "clear", windSpeed: 10, temp: 20, desc: "Normal" };
 
   const now = Date.now();
-  if (weatherCache.has(portKey)) {
-    const cached = weatherCache.get(portKey);
+  if (weatherCache.has(normKey)) {
+    const cached = weatherCache.get(normKey);
     if (now - cached.timestamp < CACHE_TTL_MS) {
       return cached.data;
     }
@@ -130,7 +131,6 @@ async function fetchPortLiveWeather(portKey) {
     let severity = "clear";
     let desc = "Clear / Fair";
 
-    // Storm conditions (High winds > 45km/h, thunderstorms code 95-99, gale snow 75-77)
     if (wind >= 45 || [95, 96, 99, 75, 77, 85, 86].includes(code)) {
       severity = "storm";
       desc = `Storm Advisory (${wind} km/h wind)`;
@@ -140,17 +140,71 @@ async function fetchPortLiveWeather(portKey) {
     }
 
     const result = { severity, windSpeed: wind, temp, desc, code };
-    weatherCache.set(portKey, { timestamp: now, data: result });
+    weatherCache.set(normKey, { timestamp: now, data: result });
     return result;
   } catch (err) {
-    logger.warn(`Open-Meteo live weather lookup failed for ${portKey}: ${err.message}`);
+    logger.warn(`Open-Meteo live weather lookup failed for ${normKey}: ${err.message}`);
     const fallback = { severity: "clear", windSpeed: 12, temp: 20, desc: "Live service standby" };
     return fallback;
   }
 }
 
 /**
- * Enrich shipment route with real distances, live port weather, and congestion indices
+ * Calculate dynamic real-time port congestion based on baseline profile,
+ * live wind & squall impact on crane operations, local time-of-day peak traffic,
+ * and active shipments tracked on the ledger.
+ */
+function calculateLivePortCongestion(portKey, liveWeather, activeShipmentCount = 0) {
+  const normKey = normalizePortName(portKey);
+  const port = PORTS_DATA[normKey] || { baseCongestion: 0.5, lon: 0 };
+  const base = port.baseCongestion || 0.5;
+
+  // 1. Weather Impact: High wind stops or slows container gantry cranes
+  let weatherDelta = 0;
+  let weatherNote = "Normal crane operations";
+  if (liveWeather?.severity === "storm" || (liveWeather?.windSpeed || 0) >= 45) {
+    weatherDelta = 0.22;
+    weatherNote = "Severe wind crane stoppage (+22% queue)";
+  } else if (liveWeather?.severity === "moderate" || (liveWeather?.windSpeed || 0) >= 25) {
+    weatherDelta = 0.10;
+    weatherNote = "Moderate wind slowdown (+10% queue)";
+  }
+
+  // 2. Diurnal / Timezone Impact: Local daylight gate/berth working hours (08:00 - 18:00)
+  const now = new Date();
+  const estimatedUtcOffsetHours = Math.round((port.lon || 0) / 15);
+  const localHour = (now.getUTCHours() + estimatedUtcOffsetHours + 24) % 24;
+  const isPeakHours = localHour >= 8 && localHour <= 18;
+  const diurnalDelta = isPeakHours ? 0.05 : -0.04;
+  const timeNote = isPeakHours
+    ? `Peak diurnal shift (${localHour}:00 local)`
+    : `Off-peak night shift (${localHour}:00 local)`;
+
+  // 3. Active Vessel / Cargo Queue load factor
+  const queueDelta = Math.min(0.12, (activeShipmentCount || 0) * 0.025);
+
+  const raw = base + weatherDelta + diurnalDelta + queueDelta;
+  const finalCongestion = Math.min(0.95, Math.max(0.15, raw));
+
+  return {
+    port: normKey,
+    label: port.label || normKey,
+    congestion: Number(finalCongestion.toFixed(2)),
+    baseCongestion: base,
+    breakdown: {
+      base: Math.round(base * 100),
+      weatherDelta: Math.round(weatherDelta * 100),
+      diurnalDelta: Math.round(diurnalDelta * 100),
+      queueDelta: Math.round(queueDelta * 100),
+      weatherNote,
+      timeNote,
+    },
+    liveWeather,
+  };
+}
+
+/**
+ * Enrich shipment route with real distances, live port weather, and dynamic congestion
  */
 async function enrichShipmentRoute(origin, destination, extra = {}) {
   const originKey = normalizePortName(origin);
@@ -170,13 +224,18 @@ async function enrichShipmentRoute(origin, destination, extra = {}) {
     weatherSeverity = "moderate";
   }
 
-  // Base congestions from port profiles
-  const originCongestion = Number(extra.origin_congestion || extra.originCongestion || PORTS_DATA[originKey]?.baseCongestion || 0.5);
-  const destCongestion = Number(extra.destination_congestion || extra.destinationCongestion || PORTS_DATA[destKey]?.baseCongestion || 0.5);
+  // Calculate dynamic live congestions
+  const liveOrigin = calculateLivePortCongestion(originKey, originWeather, extra.activeOriginShipments || 0);
+  const liveDest = calculateLivePortCongestion(destKey, destWeather, extra.activeDestShipments || 0);
+
+  const originCongestion = Number(extra.origin_congestion ?? extra.originCongestion ?? liveOrigin.congestion);
+  const destCongestion = Number(extra.destination_congestion ?? extra.destinationCongestion ?? liveDest.congestion);
 
   // Scaled transit & delay benchmarks based on real distance
   const transitDays = Math.max(2, Math.round(distanceKm / 750));
-  const routeAvgDelayDays = Number(extra.route_avg_delay_days || extra.routeAvgDelayDays || Math.max(1.0, (transitDays * 0.12).toFixed(1)));
+  const routeAvgDelayDays = Number(
+    extra.route_avg_delay_days || extra.routeAvgDelayDays || Math.max(1.0, (transitDays * 0.12).toFixed(1))
+  );
 
   return {
     origin_port: originKey,
@@ -184,6 +243,8 @@ async function enrichShipmentRoute(origin, destination, extra = {}) {
     distance_km: distanceKm,
     origin_congestion: originCongestion,
     destination_congestion: destCongestion,
+    origin_telemetry: liveOrigin,
+    destination_telemetry: liveDest,
     weather_severity: weatherSeverity,
     route_avg_delay_days: routeAvgDelayDays,
     transit_days: transitDays,
@@ -199,5 +260,6 @@ module.exports = {
   normalizePortName,
   getMaritimeDistance,
   fetchPortLiveWeather,
+  calculateLivePortCongestion,
   enrichShipmentRoute,
 };

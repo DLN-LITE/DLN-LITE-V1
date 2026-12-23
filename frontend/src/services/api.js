@@ -19,6 +19,20 @@ const api = axios.create({
   headers: { "Content-Type": "application/json" },
 });
 
+// Attach active role session so backend selects the matching Fabric X.509 identity
+api.interceptors.request.use((config) => {
+  try {
+    const saved = JSON.parse(window.localStorage.getItem("dln-lite-role-session") || "null");
+    config.headers["x-user-role"] = saved?.role || "shipper";
+    if (saved?.org) {
+      config.headers["x-user-org"] = saved.org;
+    }
+  } catch {
+    config.headers["x-user-role"] = "shipper";
+  }
+  return config;
+});
+
 // ── Shipments ──────────────────────────────────────────────────────────────
 
 export const getAllShipments = () =>
@@ -66,6 +80,9 @@ export const getTopRoutes = () =>
 
 export const getDisruptions = () =>
   api.get("/analytics/disruptions").then((r) => r.data);
+
+export const getPortCongestion = (ports = "") =>
+  api.get(`/analytics/port-congestion${ports ? `?ports=${ports}` : ""}`).then((r) => r.data);
 
 // ── Health ─────────────────────────────────────────────────────────────────
 

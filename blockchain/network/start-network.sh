@@ -6,6 +6,18 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}"
+
+export PATH="${SCRIPT_DIR}/bin:$PATH"
+export FABRIC_CFG_PATH="${SCRIPT_DIR}"
+
+if docker compose version &>/dev/null; then
+    DOCKER_COMPOSE="docker compose"
+else
+    DOCKER_COMPOSE="docker-compose"
+fi
+
 CHANNEL_NAME="dlnchannel"
 CHAINCODE_NAME="shipment"
 CHAINCODE_VERSION="1.0"
@@ -21,6 +33,8 @@ if ! command -v docker &>/dev/null; then
     exit 1
 fi
 
+mkdir -p ./channel-artifacts
+
 # Step 1: Generate crypto material
 echo ""
 echo "📜 Step 1: Generating crypto material..."
@@ -29,7 +43,6 @@ cryptogen generate --config=./crypto-config.yaml --output=./crypto-config
 # Step 2: Create genesis block
 echo ""
 echo "📦 Step 2: Creating genesis block..."
-export FABRIC_CFG_PATH=${PWD}
 configtxgen -profile ThreeOrgsOrdererGenesis \
     -channelID system-channel \
     -outputBlock ./channel-artifacts/genesis.block
@@ -44,7 +57,7 @@ configtxgen -profile ThreeOrgsChannel \
 # Step 4: Start Docker network
 echo ""
 echo "🐳 Step 4: Starting Docker containers..."
-docker-compose -f ../../docker/fabric-docker-compose.yml up -d
+$DOCKER_COMPOSE -f ../../docker/fabric-docker-compose.yml up -d
 
 sleep 5
 

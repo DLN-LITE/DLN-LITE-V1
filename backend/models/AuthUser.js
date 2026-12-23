@@ -61,6 +61,7 @@ module.exports = {
     const doc = Array.from(memoryStore.values()).find((entry) => matchesQuery(entry, query)) || null;
     return {
       lean: async () => clone(doc),
+      exec: async () => clone(doc),
     };
   },
 

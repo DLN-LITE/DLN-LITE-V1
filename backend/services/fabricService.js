@@ -1,4 +1,4 @@
-const { Gateway } = require("fabric-network");
+const { Gateway, Wallets } = require("fabric-network");
 const path = require("path");
 const fs = require("fs");
 const { v4: uuidv4 } = require("uuid");
@@ -93,11 +93,31 @@ mockLedger.forEach((s) => {
   ];
 });
 
+const ROLE_WALLET_LABELS = new Set(["shipper", "carrier", "carrier-org2", "customs", "admin"]);
+
+// Track last known Fabric connection status for /api/health
+let lastFabricStatus = {
+  mode: "unknown",
+  identity: null,
+  channel: CHANNEL_NAME,
+  chaincode: CHAINCODE_NAME,
+  error: null,
+  checkedAt: null,
+};
+
 async function getContractForUser(userId) {
   try {
     if (userId && gateways.has(userId)) {
       const g = gateways.get(userId);
       const network = await g.getNetwork(CHANNEL_NAME);
+      lastFabricStatus = {
+        mode: "fabric",
+        identity: userId,
+        channel: CHANNEL_NAME,
+        chaincode: CHAINCODE_NAME,
+        error: null,
+        checkedAt: new Date().toISOString(),
+      };
       return network.getContract(CHAINCODE_NAME);
     }
 
@@ -119,28 +139,72 @@ async function getContractForUser(userId) {
       }
     }
 
-    const wallet = new MongoWallet();
-    let effectiveUser = userId;
-    let identityExists = effectiveUser ? await wallet.get(effectiveUser).catch(() => null) : null;
+    const fsWalletPath = path.join(__dirname, "../wallet");
+    const fsWallet = fs.existsSync(fsWalletPath)
+      ? await Wallets.newFileSystemWallet(fsWalletPath)
+      : null;
 
+    let effectiveUser = userId || null;
+    let identityExists = null;
+    let activeWallet = null;
+
+    // 1. If a known role label is requested (shipper, carrier, carrier-org2, customs, admin),
+    //    always look it up directly in the file-system wallet so ABAC attributes match exactly.
+    if (effectiveUser && ROLE_WALLET_LABELS.has(effectiveUser) && fsWallet) {
+      const roleId = await fsWallet.get(effectiveUser).catch(() => null);
+      if (roleId) {
+        activeWallet = fsWallet;
+        identityExists = true;
+      } else if (effectiveUser !== "admin") {
+        throw new Error(
+          `Role identity '${effectiveUser}' not found in backend/wallet/. Run 'node backend/scripts/sync-wallet.js' to enroll ABAC role certificates.`
+        );
+      }
+    }
+
+    // 2. Otherwise check MongoDB wallet for an email-based user identity
     if (!identityExists) {
-      // Find any enrolled user in Mongo as default gateway actor
-      const anyUser = await AuthUser.findOne({ "fabricIdentity.certificate": { $exists: true } }).catch(() => null);
-      if (anyUser) {
-        effectiveUser = anyUser.email;
+      const wallet = new MongoWallet();
+      activeWallet = wallet;
+      if (effectiveUser && !ROLE_WALLET_LABELS.has(effectiveUser)) {
         identityExists = await wallet.get(effectiveUser).catch(() => null);
+      }
+
+      if (!identityExists && !effectiveUser) {
+        try {
+          const query = AuthUser.findOne({ "fabricIdentity.certificate": { $exists: true } });
+          const anyUser = typeof query?.exec === "function" ? await query.exec() : await query?.lean?.();
+          if (anyUser?.email) {
+            effectiveUser = anyUser.email;
+            identityExists = await wallet.get(effectiveUser).catch(() => null);
+          }
+        } catch (err) {
+          // Mongo not connected or query failed
+        }
+      }
+    }
+
+    // 3. Final fallback for unspecified/read-only callers: wallet/admin.id
+    if (!identityExists && (!userId || userId === "admin") && fsWallet) {
+      const adminId = await fsWallet.get("admin").catch(() => null);
+      if (adminId) {
+        activeWallet = fsWallet;
+        effectiveUser = "admin";
+        identityExists = true;
       }
     }
 
     if (!identityExists) {
-      throw new Error(`No enrolled Fabric identity found in MongoDB for user: ${userId || "default"}`);
+      throw new Error(
+        `No enrolled Fabric identity found in wallet or MongoDB for user: ${userId || "default"}`
+      );
     }
 
     const gateway = new Gateway();
     await gateway.connect(ccp, {
-      wallet,
+      wallet: activeWallet,
       identity: effectiveUser,
-      discovery: { enabled: true, asLocalhost: true },
+      discovery: { enabled: false, asLocalhost: true },
     });
 
     gateways.set(effectiveUser, gateway);
@@ -148,9 +212,25 @@ async function getContractForUser(userId) {
     const network = await gateway.getNetwork(CHANNEL_NAME);
     const contract = network.getContract(CHAINCODE_NAME);
 
+    lastFabricStatus = {
+      mode: "fabric",
+      identity: effectiveUser,
+      channel: CHANNEL_NAME,
+      chaincode: CHAINCODE_NAME,
+      error: null,
+      checkedAt: new Date().toISOString(),
+    };
     logger.info(`Successfully connected to Fabric network as: ${effectiveUser}`);
     return contract;
   } catch (error) {
+    lastFabricStatus = {
+      mode: "fallback",
+      identity: null,
+      channel: CHANNEL_NAME,
+      chaincode: CHAINCODE_NAME,
+      error: error.message,
+      checkedAt: new Date().toISOString(),
+    };
     logger.warn(`Fabric connection unavailable (${error.message}). Falling back to in-memory ledger.`);
     return null;
   }
@@ -162,6 +242,31 @@ function parseResponse(resultBuffer) {
 }
 
 module.exports = {
+  getFabricStatus() {
+    return { ...lastFabricStatus };
+  },
+
+  async checkHealth() {
+    try {
+      const contract = await getContractForUser("admin");
+      if (!contract) {
+        return { status: "fallback", ...lastFabricStatus };
+      }
+      await contract.evaluateTransaction("GetAllShipments");
+      return { status: "ok", ...lastFabricStatus };
+    } catch (err) {
+      lastFabricStatus = {
+        mode: "degraded",
+        identity: lastFabricStatus.identity,
+        channel: CHANNEL_NAME,
+        chaincode: CHAINCODE_NAME,
+        error: err.message,
+        checkedAt: new Date().toISOString(),
+      };
+      return { status: "down", ...lastFabricStatus };
+    }
+  },
+
   async getContract(userId) {
     return await getContractForUser(userId);
   },
@@ -446,15 +551,19 @@ module.exports = {
       claimedDataJSON = maybeClaimed;
     }
 
+    const claimedStr =
+      typeof claimedDataJSON === "string"
+        ? claimedDataJSON
+        : JSON.stringify(claimedDataJSON);
+
     const contract = await this.getContract(userId);
     if (contract) {
-      const result = await contract.evaluateTransaction("VerifyIntegrity", shipmentId, JSON.stringify(claimedDataJSON));
+      const result = await contract.evaluateTransaction("VerifyIntegrity", shipmentId, claimedStr);
       return parseResponse(result);
     }
 
     const s = mockLedger.find((x) => x.shipmentId === shipmentId);
     if (!s) throw new Error("Shipment not found on ledger");
-    const claimedStr = typeof claimedDataJSON === "string" ? claimedDataJSON : JSON.stringify(claimedDataJSON);
     let claimedObj;
     try {
       claimedObj = JSON.parse(claimedStr);

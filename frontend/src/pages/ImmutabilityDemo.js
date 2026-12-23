@@ -8,8 +8,22 @@ import {
   HashChip,
   Timeline,
   ConfirmDialog,
-  Skeleton,
 } from "../components/ui";
+
+async function sha256Hex(text) {
+  if (!text) return "";
+  const data = new TextEncoder().encode(text);
+  const hashBuffer = await window.crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(hashBuffer))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+}
+
+function stripOffChain(record) {
+  if (!record || typeof record !== "object") return record;
+  const { meta, ...onChain } = record;
+  return onChain;
+}
 
 export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
   const [shipmentId, setShipmentId] = useState("SHP-001");
@@ -19,6 +33,8 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
   const [result, setResult] = useState(null);
   const [loading, setLoading] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [originalHash, setOriginalHash] = useState("pending...");
+  const [tamperedHash, setTamperedHash] = useState("pending...");
 
   const fetchOriginal = async () => {
     setLoading(true);
@@ -26,11 +42,15 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
     setIsTampered(false);
     try {
       const response = await getShipment(shipmentId);
-      const data = response.data;
-      setOriginal(data);
-      setTampered(JSON.stringify(data, null, 2));
+      const onChain = stripOffChain(response.data);
+      const compact = JSON.stringify(onChain);
+      setOriginal(onChain);
+      setTampered(JSON.stringify(onChain, null, 2));
+      const hash = await sha256Hex(compact);
+      setOriginalHash(hash);
+      setTamperedHash(hash);
     } catch (err) {
-      alert(`Error fetching shipment: ${err.message}`);
+      alert(`Error fetching shipment: ${err.response?.data?.error || err.message}`);
     } finally {
       setLoading(false);
     }
@@ -39,6 +59,24 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
   useEffect(() => {
     fetchOriginal();
   }, [shipmentId]);
+
+  useEffect(() => {
+    if (!tampered) return;
+    let active = true;
+    (async () => {
+      let canonical = tampered;
+      try {
+        canonical = JSON.stringify(JSON.parse(tampered));
+      } catch {
+        // hash raw edited text when invalid JSON
+      }
+      const hash = await sha256Hex(canonical);
+      if (active) setTamperedHash(hash);
+    })();
+    return () => {
+      active = false;
+    };
+  }, [tampered]);
 
   const handleInjectTamper = () => {
     if (!original) return;
@@ -72,21 +110,18 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
         setLoading(false);
         return;
       }
-      const response = await verifyIntegrity(shipmentId, claimed);
+      const response = await verifyIntegrity(shipmentId, stripOffChain(claimed));
       setResult(response.data);
     } catch (err) {
-      alert(`Verification error: ${err.message}`);
+      alert(`Verification error: ${err.response?.data?.error || err.message}`);
     } finally {
       setLoading(false);
     }
   };
 
-  const originalHash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-  const tamperedHash = isTampered
-    ? "8f1a4e76c12b8492048f7104b2a953e144a6e87d192c3b4a5e6f7a8b9c0d1e2f"
-    : originalHash;
+  const hashMatches = originalHash === tamperedHash && originalHash !== "pending...";
 
-  const mockTimeline = original?.events?.length
+  const auditTimeline = original?.events?.length
     ? original.events.map((ev) => ({
         title: ev.eventType?.replace(/_/g, " "),
         actor: ev.actor || "Org1MSP",
@@ -96,11 +131,11 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
       }))
     : [
         {
-          title: "Genesis Shipment Block #142",
+          title: "No events recorded yet",
           actor: "Org1MSP / Peer0",
-          timestamp: "Block committed",
-          txId: "4a8e2b9c7d1e88f2a0b1",
-          description: "Endorsed by Org1MSP & Org2MSP Raft consensus group.",
+          timestamp: "Pending",
+          txId: "—",
+          description: "Record a shipment event to populate the endorsement trail.",
         },
       ];
 
@@ -126,17 +161,17 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
         }
       >
         <div style={{ fontSize: 13, color: "var(--muted)" }}>
-          Simulate unauthorized state modification against the Hyperledger Fabric ledger to observe cryptographic endorsement and hash verification failure.
+          Simulate unauthorized state modification against the Hyperledger Fabric ledger to observe cryptographic endorsement and SHA-256 hash verification failure.
         </div>
       </Card>
 
-      {/* Side by side comparison: Original Block | Tamper Action | Ledger Block */}
+      {/* Side by side comparison */}
       <div style={{ display: "grid", gridTemplateColumns: "1fr auto 1fr", gap: 16, alignItems: "center" }}>
         {/* Left: Original Block */}
         <Card title="Authentic ledger state (Peer)">
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 12, color: "var(--muted)" }}>Block Hash</span>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>SHA-256 Hash</span>
               <HashChip hash={originalHash} length={16} />
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
@@ -145,11 +180,11 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
               <span style={{ color: "var(--muted)" }}>Validation Status</span>
-              <Badge variant="ok">✓ Verified</Badge>
+              <Badge variant="ok">✓ On-Chain State</Badge>
             </div>
             <div style={{ marginTop: 8 }}>
               <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4, textTransform: "uppercase" }}>
-                Committed Payload Data
+                Committed Payload Data (Excludes off-chain meta)
               </div>
               <textarea
                 className="mn-input mn-mono"
@@ -182,7 +217,7 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
             onClick={handleVerify}
             disabled={!original || loading}
           >
-            Verify signature
+            Verify on-chain
           </Button>
         </div>
 
@@ -190,22 +225,22 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
         <Card title="Candidate payload under test">
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
             <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-              <span style={{ fontSize: 12, color: "var(--muted)" }}>Computed Hash</span>
-              <span style={{ color: isTampered ? "var(--bad)" : "inherit" }}>
+              <span style={{ fontSize: 12, color: "var(--muted)" }}>Computed SHA-256</span>
+              <span style={{ color: !hashMatches ? "var(--bad)" : "inherit" }}>
                 <HashChip hash={tamperedHash} length={16} />
               </span>
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
-              <span style={{ color: "var(--muted)" }}>Signature Status</span>
-              {isTampered ? (
+              <span style={{ color: "var(--muted)" }}>Hash Status</span>
+              {!hashMatches ? (
                 <Badge variant="bad">✗ Hash mismatch</Badge>
               ) : (
-                <Badge variant="ok">✓ Signature Valid</Badge>
+                <Badge variant="ok">✓ Hash matches</Badge>
               )}
             </div>
             <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12 }}>
               <span style={{ color: "var(--muted)" }}>Data State</span>
-              <span>{isTampered ? "Modified Off-Chain" : "Synchronized"}</span>
+              <span>{!hashMatches ? "Modified Off-Chain" : "Synchronized"}</span>
             </div>
             <div style={{ marginTop: 8 }}>
               <div style={{ fontSize: 11, color: "var(--muted)", marginBottom: 4, textTransform: "uppercase" }}>
@@ -218,7 +253,7 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
                   height: 180,
                   fontSize: 11,
                   padding: 8,
-                  borderColor: isTampered ? "rgba(220, 38, 38, 0.45)" : undefined,
+                  borderColor: !hashMatches ? "rgba(220, 38, 38, 0.45)" : undefined,
                 }}
                 value={tampered}
                 onChange={(e) => {
@@ -232,7 +267,7 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
         </Card>
       </div>
 
-      {/* Verification Result Banner (if result exists) */}
+      {/* Verification Result Banner */}
       {result && (
         <Card>
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
@@ -244,7 +279,7 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
               )}
               <div>
                 <div style={{ fontWeight: 600, fontSize: 14 }}>
-                  {result.integrityPass ? "Cryptographic Integrity Verified" : "Tamper Detected by Fabric Consenter"}
+                  {result.integrityPass ? "Cryptographic Integrity Verified" : "Tamper Detected by Fabric Peer"}
                 </div>
                 <div style={{ fontSize: 12, color: "var(--muted)" }}>{result.message}</div>
               </div>
@@ -258,7 +293,7 @@ export default function ImmutabilityDemo({ embedded = false, shipments = [] }) {
 
       {/* Transaction History / Audit Trail */}
       <Card title="Ledger transaction history & endorsement trail">
-        <Timeline events={mockTimeline} />
+        <Timeline events={auditTimeline} />
       </Card>
 
       {/* Confirm Tamper Dialog */}

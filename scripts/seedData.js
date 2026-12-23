@@ -93,7 +93,9 @@ async function seed() {
   // Create all shipments
   for (const shipment of SAMPLE_SHIPMENTS) {
     try {
-      const res = await axios.post(`${API_BASE}/shipments`, shipment);
+      const res = await axios.post(`${API_BASE}/shipments`, shipment, {
+        headers: { "x-user-role": "shipper", "x-user-org": "Org1MSP" },
+      });
       const id  = res.data.data.shipmentId;
       createdIds.push({ id, containerId: shipment.containerId });
       console.log(`✅ Created: ${id} (${shipment.containerId}) — ${shipment.origin} → ${shipment.destination}`);

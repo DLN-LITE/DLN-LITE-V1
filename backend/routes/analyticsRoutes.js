@@ -138,4 +138,30 @@ router.get("/disruptions", async (req, res) => {
   }
 });
 
+// Live Port Congestion: Real-time dynamic congestion indices for ports
+router.get("/port-congestion", async (req, res) => {
+  try {
+    const requested = req.query.ports ? req.query.ports.split(",") : Object.keys(maritimeService.PORTS_DATA);
+    const shipments = (await fabricService.getAllShipments()) || [];
+    const activeShipments = shipments.filter((s) => s.status !== "DELIVERED");
+
+    const results = {};
+    for (const rawPort of requested) {
+      const portKey = maritimeService.normalizePortName(rawPort);
+      const activeAtPort = activeShipments.filter(
+        (s) => s.origin?.includes(portKey) || s.destination?.includes(portKey)
+      ).length;
+
+      const liveWeather = await maritimeService.fetchPortLiveWeather(portKey);
+      const telemetry = maritimeService.calculateLivePortCongestion(portKey, liveWeather, activeAtPort);
+      results[portKey] = telemetry;
+    }
+
+    res.json({ success: true, data: results });
+  } catch (e) {
+    logger.error(`Port congestion lookup error: ${e.message}`);
+    res.status(500).json({ success: false, error: e.message });
+  }
+});
+
 module.exports = router;

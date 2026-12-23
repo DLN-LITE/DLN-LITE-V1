@@ -6,13 +6,22 @@
 
 set -e
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "${SCRIPT_DIR}"
+
+if docker compose version &>/dev/null; then
+    DOCKER_COMPOSE="docker compose"
+else
+    DOCKER_COMPOSE="docker-compose"
+fi
+
 echo "============================================"
 echo " DLN-Lite Network Teardown"
 echo "============================================"
 
 echo ""
 echo "🛑 Stopping Fabric containers..."
-docker-compose -f ../../docker/fabric-docker-compose.yml down --volumes --remove-orphans
+$DOCKER_COMPOSE -f ../../docker/fabric-docker-compose.yml down --volumes --remove-orphans
 
 echo ""
 echo "🗑️  Removing generated crypto material..."
